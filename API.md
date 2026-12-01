@@ -6,13 +6,13 @@
 * begin(mode, deviceName, securityMode, pairingPolicy) – Same as above, with explicit onboarding policy for new peers.
 * end() – Stop advertising, disconnect client (if any), free resources, reset internal state.
 
-Supported modes are Fast, LongRange, LowPower, and Balanced. Fast adapts between
-2M and 1M PHY; LongRange remains coded and adapts between S=2 and S=8;
-LowPower and Balanced remain on 1M. See `Operation_Modes.md` for connection,
+`BLESerial::Mode` supports `Fast`, `LongRange`, `LowPower`, and `Balanced`.
+Fast adapts between 2M and 1M PHY. LongRange uses coded PHY and adapts between
+S=2 and S=8. LowPower and Balanced remain on 1M. See `Operation_Modes.md` for connection,
 MTU, power, and pacing defaults. PHY changes require consecutive filtered-RSSI
 decisions and use separate downgrade and upgrade confirmation counts.
-Supported security is None, JustWorks and PasskeyDisplay.
-Supported pairing policies are AlwaysOpen, Windowed and BondedOnly.
+`BLESerial::Security` supports `None`, `JustWorks`, and `PasskeyDisplay`.
+`BLESerial::PairingPolicy` supports `AlwaysOpen`, `Windowed`, and `BondedOnly`.
 
 ### Stream / I/O (Arduino Stream-compatible where applicable)
 
@@ -53,10 +53,10 @@ Supported pairing policies are AlwaysOpen, Windowed and BondedOnly.
 
 ### Pumping / Scheduling
 
-* update() – Call periodically when in Polling pump mode (non-ESP32 or when PumpMode::Polling selected) to advance TX/RSSI logic.
+* update() – Call periodically in `BLESerial::PumpMode::Polling` to advance TX/RSSI logic. Non-ESP32 targets always use polling.
 * flush() – Drain queued and in-flight TX within its bounded wait. In task mode it wakes the TX worker; in polling mode it pumps locally.
-* setPumpMode(Polling | Task) – Select manual loop pumping or ESP32 FreeRTOS background task. If task creation fails, the library falls back to Polling; use `getPumpMode()` in the loop.
-* getPumpMode() – Current mode.
+* setPumpMode(mode) – Select `BLESerial::PumpMode::Polling` for manual pumping or `BLESerial::PumpMode::Task` for an ESP32 FreeRTOS background task. If task creation fails, the library falls back to polling. Use `getPumpMode()` in the loop.
+* getPumpMode() – Return the current `BLESerial::PumpMode`.
 
 ### Adaptive TX Pacing
 
@@ -83,22 +83,22 @@ Supported pairing policies are AlwaysOpen, Windowed and BondedOnly.
 
 ### Security
 
-* `Security::None` – No BLE pairing or link encryption required.
-* `Security::JustWorks` – Encrypted bonded LE Secure Connections link without passkey entry.
-* `Security::PasskeyDisplay` – Encrypted bonded connection with displayed 6-digit passkey and MITM protection.
-* `PairingPolicy::AlwaysOpen` – Current/default behavior. New peers may pair whenever they connect.
-* `PairingPolicy::Windowed` – New peers may pair only while a temporary pairing window is open. Bonded peers may always reconnect.
-* `PairingPolicy::BondedOnly` – New peers are rejected by default. Bonded peers may reconnect. A temporary pairing window can still be opened manually.
+* `BLESerial::Security::None` – No BLE pairing or link encryption required.
+* `BLESerial::Security::JustWorks` – Encrypted bonded LE Secure Connections link without passkey entry.
+* `BLESerial::Security::PasskeyDisplay` – Encrypted bonded connection with displayed 6-digit passkey and MITM protection.
+* `BLESerial::PairingPolicy::AlwaysOpen` – Default policy. New peers may pair whenever they connect.
+* `BLESerial::PairingPolicy::Windowed` – New peers may pair only while a temporary pairing window is open. Bonded peers may always reconnect.
+* `BLESerial::PairingPolicy::BondedOnly` – New peers are rejected by default. Bonded peers may reconnect. A temporary pairing window can still be opened manually.
 * `setPairingPolicy(policy)` – Change onboarding policy at runtime.
 * `getPairingPolicy()` – Return current onboarding policy.
 * `openPairingWindow(durationMs)` – Temporarily allow new peers to pair, typically after a physical button press.
 * `closePairingWindow()` – Close the temporary pairing window immediately.
 * `isPairingWindowOpen()` – True while the temporary pairing window is still active.
 
-Notes:
-* Pairing policies matter only for secure modes (`JustWorks`, `PasskeyDisplay`). With `Security::None`, the library does not gate clients by bond state.
-* Existing users do not need to change code. `begin(mode, deviceName, securityMode)` still behaves as before because the default pairing policy is `AlwaysOpen`.
-* Typical appliance flow: initialize with `BondedOnly`, then call `openPairingWindow(60000)` when a hardware button is pressed.
+* Pairing policies apply to `BLESerial::Security::JustWorks` and `BLESerial::Security::PasskeyDisplay`. `BLESerial::Security::None` allows clients regardless of bond state.
+* The three-argument `begin(mode, deviceName, securityMode)` uses the configured
+  pairing policy, which defaults to `BLESerial::PairingPolicy::AlwaysOpen`.
+* To pair on a button press, initialize with `BLESerial::PairingPolicy::BondedOnly` and call `openPairingWindow(60000)` when the button is pressed.
 
 ### Diagnostics / Logging
 
@@ -117,7 +117,7 @@ Notes:
 
 * isConnected() – True if a client connection is active.
 * isSubscribed() – True if client subscribed to TX characteristic (notify/indicate enabled).
-* getMode() – Configured operating Mode (Fast, LowPower, LongRange, Balanced).
+* getMode() – Return the configured `BLESerial::Mode`.
 * getMtu() – Active negotiated ATT MTU; returns 23 while disconnected.
 * isEncrypted() – True if connection has active encryption.
 * getPhy() – "1M", "2M", or "Coded" (current PHY).

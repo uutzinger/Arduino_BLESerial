@@ -31,6 +31,10 @@ A throughput of more than **100k bytes/s** and a latency of **10..20 ms** was ac
 
 Installation occurs through the Arduino library manager.
 
+When upgrading from 1.x, qualify any BLESerial enums your sketch used at global
+scope, for example `BLESerial::Mode::Fast`. See the full list in the
+[changelog](./CHANGELOG.md).
+
 ## Dependencies
 
 - [NimBLE-Arduino](https://github.com/h2zero/NimBLE-Arduino)
@@ -66,8 +70,8 @@ void setup() {
   // Optional: Serial is the default. Serial1 or any custom Print is accepted.
   ble.setDiagnosticOutput(Serial);
 
-  // Security::None | JustWorks | PasskeyDisplay
-  // Mode::Fast | LowPower | LongRange | Balanced
+  // BLESerial::Security values are None, JustWorks, and PasskeyDisplay.
+  // BLESerial::Mode values are Fast, LowPower, LongRange, and Balanced.
   ble.begin(BLESerial::Mode::Fast, "BLESerialDevice", BLESerial::Security::None);
 
   #ifdef ARDUINO_ARCH_ESP32

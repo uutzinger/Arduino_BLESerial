@@ -554,3 +554,7 @@ Examples:
   .        - Start/stop measurement
   z        - Toggle continuous data display
 ```
+
+### P2 - NameSpace and API Cleanup
+
+- [x] Merge [BenUniqcode’s PR #1](https://github.com/uutzinger/Arduino_BLESerial/pull/1) and document the enum migration for 2.0.0. `Mode`, `Security`, `PairingPolicy`, `PumpMode`, `TxState`, and `TxSuccess` now live in `BLESerial`. The API reference uses qualified names, and the changelog explains how to update sketches that used the global names.

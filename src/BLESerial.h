@@ -68,7 +68,7 @@ extern "C" {
 /* Constants   */
 /******************************************************************************************************/
 
-#define BLE_SERIAL_VERSION_STRING "BLE Serial Library v1.3.0"
+#define BLE_SERIAL_VERSION_STRING "BLE Serial Library v2.0.0"
 #define BLE_SERIAL_APPEARANCE 0x0540 // Generic Sensor
 
 // Max GATT MTU supported (ESP32 max 517); 
