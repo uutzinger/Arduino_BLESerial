@@ -1,4 +1,9 @@
 ## Changelog
+- December 2026 version 2.0.1 — Fixed `LineReader` command framing. CR and LF
+  each end a line, and CRLF counts as one delimiter even across BLE packets.
+  Oversized or binary input is discarded through its delimiter.
+  Existing callers can keep using `poll()`. Use `pollResult()` to distinguish
+  rejected input from incomplete input and set a per-call byte budget.
 - December 2026 version 2.0.0 — Moved `Mode`, `Security`, `PairingPolicy`,
   `PumpMode`, `TxState`, and `TxSuccess` into `BLESerial` to prevent global name
   collisions with sketches and other libraries. Sketches using the old global

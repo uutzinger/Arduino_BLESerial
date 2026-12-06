@@ -1,65 +1,73 @@
-// Simple, non-blocking line reader for any Stream.
-// Usage:
-//   LineReader<128> lr;
-//   char line[128];
-//   if (lr.poll(bleSerial, line, sizeof(line))) { /* got a full line */ }
-//
-
+// Non-blocking reader for ASCII command lines from an Arduino Stream.
 #ifndef LINEREADER_H
 #define LINEREADER_H
 
+#include <Stream.h>
+#include <string.h>
+
 template <size_t N>
 class LineReader {
+    static_assert(N > 0, "LineReader needs room for a NUL terminator");
+
 public:
-    LineReader() : idx_(0), sawCR_(false) {}
+    enum class Result { Pending, Line, Rejected };
 
-    // Returns true when a full line is collected; writes NUL-terminated line into out.
-    // Lines end on '\n' or '\r\n' (CRLF). Carriage return alone also ends a line.
-    bool poll(Stream& s, char* out, size_t outLen) {
-        while (s.available() > 0) {
-            int c = s.read();
-            if (c < 0) break;
+    // Legacy interface. Only complete, valid lines are passed to callers.
+    bool poll(Stream& stream, char* out, size_t outLen) {
+        return pollResult(stream, out, outLen) == Result::Line;
+    }
 
-            if (c == '\r') {
-                sawCR_ = true;
-                continue;
+    // Consume at most maxBytes bytes and return at most one line or rejection.
+    // A CR ends a line immediately. A single following LF is consumed with it,
+    // even when it arrives in a later poll. Empty lines are valid.
+    // Only Line writes to out, with a NUL terminator. Rejected input is consumed
+    // through its delimiter, so neither its prefix nor its suffix is returned.
+    Result pollResult(Stream& stream, char* out, size_t outLen, size_t maxBytes = N) {
+        for (size_t count = 0; count < maxBytes && stream.available() > 0; ++count) {
+            const int byte = stream.read();
+            if (byte < 0) break;
+
+            if (skipLF_) {
+                skipLF_ = false;
+                if (byte == '\n') continue;
             }
-            if (c == '\n' || sawCR_) {
-                // Finish line
-                buf_[min(idx_, N - 1)] = '\0';
-                copyOut(out, outLen);
-                idx_ = 0;
-                sawCR_ = false;
-                return true;
+
+            if (byte == '\r' || byte == '\n') {
+                skipLF_ = byte == '\r';
+                const size_t length = length_;
+                const bool rejected = discarding_ || !out || length >= outLen;
+                length_ = 0;
+                discarding_ = false;
+                if (rejected) return Result::Rejected;
+
+                memcpy(out, buffer_, length);
+                out[length] = '\0';
+                return Result::Line;
             }
 
-            if (idx_ < N - 1) {
-                buf_[idx_++] = (char)c;
-            } else {
-                // Buffer full: terminate and emit as a line, then reset.
-                buf_[N - 1] = '\0';
-                copyOut(out, outLen);
-                idx_ = 0;
-                sawCR_ = false;
-                return true;
+            if (!discarding_) {
+                if (length_ == N - 1 || (byte != '\t' && (byte < ' ' || byte > '~'))) {
+                    discarding_ = true;
+                } else {
+                    buffer_[length_++] = static_cast<char>(byte);
+                }
             }
         }
-        return false;
+        return Result::Pending;
     }
 
-    void reset() { idx_ = 0; sawCR_ = false; }
+    // Drop a partial command and delimiter state when the stream's peer changes.
+    void reset() {
+        length_ = 0;
+        discarding_ = false;
+        skipLF_ = false;
+    }
 
 private:
-    void copyOut(char* out, size_t outLen) {
-        if (!out || outLen == 0) return;
-        size_t n = min(outLen - 1, idx_);
-        memcpy(out, buf_, n);
-        out[n] = '\0';
-    }
-
-    char   buf_[N]{};
-    size_t idx_;
-    bool   sawCR_;
+    char buffer_[N]{};
+    size_t length_ = 0;
+    bool discarding_ = false;
+    bool skipLF_ = false;
 };
 
 #endif // LINEREADER_H

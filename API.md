@@ -36,6 +36,64 @@ decisions and use separate downgrade and upgrade confirmation counts.
 * writeReady() – True if a client is subscribed and producer lock is not asserted.
 * writeAvailable() – Remaining free space in TX ring (capacity - used).
 
+### LineReader
+
+Include `<Linereader.h>` to read ASCII command lines from an Arduino `Stream`,
+such as USB `Serial` or a `BLESerial` instance. Keep one `LineReader<N>`
+per input stream. `N` is the internal capacity, including the NUL terminator.
+For example, `LineReader<128>` accepts up to 127 content bytes.
+
+| Method | Behavior |
+|---|---|
+| `bool poll(Stream& stream, char* out, size_t outLen)` | Reads up to `N` bytes and returns `true` when it produces a line. Both `Pending` and `Rejected` map to `false`. |
+| `Result pollResult(Stream& stream, char* out, size_t outLen, size_t maxBytes = N)` | Reads up to `maxBytes` bytes and reports at most one completed line or rejection. Delimiters and discarded bytes count toward the budget. |
+| `void reset()` | Clears a partial line, any pending rejection, and CRLF state. Call it at a BLE peer change before parsing the new connection. It leaves bytes in the stream's RX buffer. |
+
+`outLen` is the size of the destination buffer in bytes, including room for
+the NUL terminator. Only `Result::Line` writes to `out`.
+
+- `Result::Line` returns the complete command, including an empty command if the
+  sender entered only a delimiter. CR or LF ends a line immediately, and a
+  following LF after CR belongs to the same delimiter, even across polls.
+- `Result::Rejected` is returned after the delimiter of an oversized or
+  invalid line. Printable ASCII and tabs are accepted. Other content bytes,
+  including NUL and UTF-8 multibyte characters, cause the entire line to be
+  discarded. A null destination or one too small for the full line and
+  terminator also yields `Rejected`.
+- `Result::Pending` means the call produced no line or rejection. The reader
+  retains its state for the next call. A call may reach its byte budget while
+  input is still buffered.
+
+Existing sketches can keep using `poll()` in their main loop. If a sketch
+previously polled just once in response to a receive event, keep polling on
+subsequent loop passes to handle buffered input. A `false` return can occur
+while bytes are still queued. Sketches that used previously truncated
+commands should allow enough space for the full line and its terminator.
+
+The example below echoes valid nonempty lines and prints a message for rejected
+input. Call it once per loop pass for each stream you want to service, with a
+separate reader for each stream.
+
+```cpp
+#include <Linereader.h>
+
+using CommandReader = LineReader<128>;
+
+void serviceCommands(Stream& stream, CommandReader& reader) {
+  char line[128];
+  switch (reader.pollResult(stream, line, sizeof(line), 64)) {
+    case CommandReader::Result::Line:
+      if (line[0] != '\0') stream.println(line);
+      break;
+    case CommandReader::Result::Rejected:
+      stream.println("Invalid or oversized command.");
+      break;
+    case CommandReader::Result::Pending:
+      break;
+  }
+}
+```
+
 ### TX Write Behavior
 
 * Normal Arduino `Print` paths are reliable and bounded by default. `write()`,
