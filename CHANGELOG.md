@@ -1,4 +1,9 @@
 ## Changelog
+- December 2026 version 2.1.0 — Added faster advertising at startup and after
+  disconnect in Balanced, Fast, LongRange, and LowPower. Each mode returns to
+  its regular advertising interval when its discovery window expires.
+  Scan responses prioritize the full device name, and advertising diagnostics
+  report whether discovery or regular advertising became active.
 - December 2026 version 2.0.1 — Fixed `LineReader` command framing. CR and LF
   each end a line, and CRLF counts as one delimiter even across BLE packets.
   Oversized or binary input is discarded through its delimiter.

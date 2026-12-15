@@ -8,6 +8,24 @@ can start. A four-second holdoff follows an immediate request failure or a PHY
 completion (successful or failed), followed by fresh RSSI confirmation samples.
 Pending PHY requests are cleared on disconnect and shutdown.
 
+### Advertising
+
+Each mode advertises more frequently at startup and for a shorter window after
+a disconnect. A connection ends the window. If the window expires first,
+advertising returns to the regular interval.
+
+| Mode | Regular advertising interval | Faster advertising interval | Startup window | After disconnect |
+|---|---:|---:|---:|---:|
+| Balanced | 500–1,000 ms | 100–150 ms | 20 s | 10 s |
+| Fast | 100–150 ms | 50–75 ms | 20 s | 10 s |
+| LongRange | 500–1,000 ms | 100–150 ms | 20 s | 10 s |
+| LowPower | 1,000–2,000 ms | 250–500 ms | 10 s | 5 s |
+
+The primary advertisement carries the NUS UUID. Active scanners can read the
+device name from the scan response. BLESerial drops manufacturer data first
+and then Appearance as needed to fit a full name of up to 29 bytes. Names
+longer than 29 bytes are advertised as shortened names.
+
 ### Fast (throughput + low latency)
 
 ```cpp

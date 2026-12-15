@@ -14,6 +14,12 @@
 #include <new>
 #include "BLESerial.h"
 
+#ifdef USING_NIMBLE_ARDUINO_HEADERS
+  #include "nimble/porting/nimble/include/nimble/nimble_port.h"
+#else
+  #include "nimble/nimble_port.h"
+#endif
+
 #ifdef ARDUINO_ARCH_ESP32
   TaskHandle_t BLESerial::rssiTaskHandle = nullptr;
   TaskHandle_t BLESerial::txTaskHandle   = nullptr;
@@ -67,6 +73,30 @@ static const char *pairingPolicyName(BLESerial::PairingPolicy policy) {
   }
 }
 
+struct AdvertisingTiming {
+  uint16_t regularMin;
+  uint16_t regularMax;
+  uint16_t discoveryMin;
+  uint16_t discoveryMax;
+  uint32_t startupMs;
+  uint32_t reconnectMs;
+};
+
+static AdvertisingTiming advertisingTiming(BLESerial::Mode mode) {
+  // Convert milliseconds to 0.625 ms advertising interval units.
+  constexpr auto units = [](uint16_t ms) { return static_cast<uint16_t>(ms * 8u / 5u); };
+  switch (mode) {
+    case BLESerial::Mode::Fast:
+      return {units(100), units(150), units(50), units(75), 20000, 10000};
+    case BLESerial::Mode::LowPower:
+      return {units(1000), units(2000), units(250), units(500), 10000, 5000};
+    case BLESerial::Mode::LongRange:
+    case BLESerial::Mode::Balanced:
+    default:
+      return {units(500), units(1000), units(100), units(150), 20000, 10000};
+  }
+}
+
 
 BLESerial *BLESerial::active = nullptr;
 
@@ -108,12 +138,12 @@ public:
     if (!owner) return;
     auto &s = *owner;
 
-    s.expirePairingWindowIfNeeded();
-
     // Peer address as string
     s.peerAddr        = connInfo.getAddress().toString();
 
     s.deviceConnected = true;
+    s.discoveryDeadlineMs = 0;
+    s.expirePairingWindowIfNeeded();
     s.connHandle      = connInfo.getConnHandle();
     s.linkEncrypted   = connInfo.isEncrypted();
     s.mtu             = connInfo.getMTU();
@@ -331,16 +361,6 @@ public:
     // sendIntervalUs will be >= minSendIntervalUS
     // probing/backoff state reset
 
-    s.expirePairingWindowIfNeeded();
-    s.applyPairingPolicy(false);
-
-    // Restart advertising
-    if (s.advertising) {
-      s.advertising->start();
-    } else {
-      NimBLEDevice::startAdvertising();
-    }
-
     #ifdef ARDUINO_ARCH_ESP32
       s.suspendTxTask();
       s.suspendRSSITask();
@@ -349,9 +369,14 @@ public:
     const uint8_t hci = static_cast<uint8_t>(reason & 0xFF);
     diagnostic(LOG_LEVEL_INFO, "INFO",
       "BLESerial: Client [%s] disconnected "
-      "(reason=%u %s). Advertising restarted.",
+      "(reason=%u %s).",
       connInfo.getAddress().toString().c_str(),
       hci, hciDisconnectReasonStr(hci));
+    if (s.advertisingEnabled) {
+      s.expirePairingWindowIfNeeded(false);
+      s.applyPairingPolicy(false);
+      s.startDiscovery(true);
+    }
     if (s.onClientDisconnect) {
       s.onClientDisconnect(connInfo.getAddress().toString(), hci); // user provided addon callback
     }
@@ -761,6 +786,14 @@ int BLESerial::gapEventHandler(struct ble_gap_event *ev, void * /*arg*/) {
   BLESerial &s = *inst;
 
   switch (ev->type) {
+    case BLE_GAP_EVENT_CONNECT:
+      // NimBLE may automatically restart an interrupted advertisement without
+      // a timeout. Restore the remaining discovery time in either callback order.
+      if (ev->connect.status != 0 && s.discoveryDeadlineMs != 0) {
+        s.startAdvertising("failed connection", true);
+      }
+      return 0;
+
     case BLE_GAP_EVENT_PHY_UPDATE_COMPLETE:
     {
       const auto &p = ev->phy_updated;
@@ -973,7 +1006,6 @@ int BLESerial::gapEventHandler(struct ble_gap_event *ev, void * /*arg*/) {
       return 0;
     }
 
-    // case BLE_GAP_EVENT_CONNECT:
     // case BLE_GAP_EVENT_DISCONNECT:
     // case BLE_GAP_EVENT_SUBSCRIBE:
     // case BLE_GAP_EVENT_NOTIFY_TX:
@@ -1229,41 +1261,50 @@ bool BLESerial::begin(Mode newMode, const char *deviceName, Security newSecure)
     diagnostic(LOG_LEVEL_ERROR, "ERROR", "BLESerial: Advertising creation failed.");
     return failBegin();
   }
-  if (mode == Mode::Fast) {
-    advertising->setMinInterval(0x00A0); // 100ms
-    advertising->setMaxInterval(0x00F0); // 150ms
-  } else if (mode == Mode::LowPower) {
-    advertising->setMinInterval(0x0640); // 1.0 s
-    advertising->setMaxInterval(0x0C80); // 2.0 s
-  } else {
-    advertising->setMinInterval(0x0320); // 0.5 s
-    advertising->setMaxInterval(0x0640); // 1.0 s
+  constexpr size_t maxNameBytes = BLE_HS_ADV_MAX_FIELD_SZ;
+  constexpr size_t optionalFieldBytes = 4; // 2-byte value plus length and type
+  std::string advertisedName(deviceName);
+  const bool completeName = advertisedName.size() <= maxNameBytes;
+  if (!completeName) {
+    size_t shortenedLength = maxNameBytes;
+    // Avoid splitting a UTF-8 code point at the packet boundary.
+    while (shortenedLength > 0 && (advertisedName[shortenedLength] & 0xC0) == 0x80) {
+      --shortenedLength;
+    }
+    advertisedName.resize(shortenedLength);
   }
+  const size_t spareBytes = maxNameBytes - advertisedName.size();
+  const uint8_t manufacturer[] = {0xFF, 0xFF};
+
   // Flags are recommended in primary ADV (general discoverable, no BR/EDR)
   if (!advData.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP) ||
       !advData.addServiceUUID(BLE_SERIAL_SERVICE_UUID) ||
       !advData.addTxPower() ||
-      !scanData.setName(deviceName) ||
-      !scanData.setAppearance(BLE_SERIAL_APPEARANCE)) {
+      !scanData.setName(advertisedName, completeName) ||
+      (spareBytes >= optionalFieldBytes && !scanData.setAppearance(BLE_SERIAL_APPEARANCE)) ||
+      (spareBytes >= 2 * optionalFieldBytes &&
+       !scanData.setManufacturerData(manufacturer, sizeof(manufacturer)))) {
     diagnostic(LOG_LEVEL_ERROR, "ERROR", "BLESerial: Advertisement data construction failed.");
     return failBegin();
   }
 
-  // Scan Response: put the full name here (saves ADV space)
-  const uint8_t mfg[] = {0xFF, 0xFF}; // 0xFFFF + 27 bytes max
-  if (!scanData.setManufacturerData(std::string((const char *)mfg, sizeof(mfg))) ||
-      !advertising->setAdvertisementData(advData) ||
+  advertising->enableScanResponse(true);
+  if (!advertising->setAdvertisementData(advData) ||
       !advertising->setScanResponseData(scanData)) {
     diagnostic(LOG_LEVEL_ERROR, "ERROR", "BLESerial: Advertisement configuration failed.");
     return failBegin();
   }
-  expirePairingWindowIfNeeded();
+  advertising->setAdvertisingCompleteCallback([this](NimBLEAdvertising*) {
+    // NimBLE also calls this when its host recovers during timed advertising.
+    startAdvertising("discovery completion");
+  });
+  expirePairingWindowIfNeeded(false);
   applyPairingPolicy(false);
-  if (!advertising->start()) {
-    diagnostic(LOG_LEVEL_ERROR, "ERROR", "BLESerial: Advertising start failed.");
+  ble_npl_event_init(&advertisingRestartEvent, resumeAdvertising, this);
+  advertisingEnabled = true;
+  if (!startDiscovery(false)) {
     return failBegin();
   }
-  diagnostic(LOG_LEVEL_INFO, "INFO", "BLESerial: Advertising started.");
 
   // Initialize watermarks
   updateWaterMarks(static_cast<size_t>(txChunkSize));
@@ -1299,11 +1340,19 @@ bool BLESerial::begin(Mode newMode,
 // ===== BLESerial end() ========================================================================
 void BLESerial::end()
 {
+  const bool restartEventInitialized = advertisingEnabled.exchange(false);
+  discoveryDeadlineMs = 0;
   // Stop RSSI task first (ESP32)
   #ifdef ARDUINO_ARCH_ESP32
     stopTxTask();
     stopRSSITask();
   #endif
+
+  if (restartEventInitialized) {
+    ble_npl_eventq_remove(nimble_port_get_dflt_eventq(), &advertisingRestartEvent);
+    ble_npl_event_deinit(&advertisingRestartEvent);
+    advertisingRestartReason = nullptr;
+  }
 
   // Stop advertising
   if (advertising)
@@ -1498,7 +1547,7 @@ void BLESerial::refreshPasskey() {
   diagnostic(LOG_LEVEL_INFO, "INFO", "BLESerial: Refreshed passkey for pairing: %06u.", passkey);
 }
 
-void BLESerial::expirePairingWindowIfNeeded() {
+void BLESerial::expirePairingWindowIfNeeded(bool restartAdvertising) {
   if (!pairingWindowOpen) return;
   if (isPairingWindowOpen()) return;
 
@@ -1507,7 +1556,7 @@ void BLESerial::expirePairingWindowIfNeeded() {
 
   diagnostic(LOG_LEVEL_INFO, "INFO", "BLESerial: Pairing window expired.");
 
-  applyPairingPolicy();
+  if (restartAdvertising) applyPairingPolicy();
 }
 
 void BLESerial::syncWhiteListFromBonds() {
@@ -1526,6 +1575,65 @@ void BLESerial::syncWhiteListFromBonds() {
   }
 }
 
+bool BLESerial::startDiscovery(bool reconnect) {
+  const auto timing = advertisingTiming(mode);
+  const uint32_t deadline = millis() + (reconnect ? timing.reconnectMs : timing.startupMs);
+  discoveryDeadlineMs = deadline == 0 ? 1 : deadline;
+  return startAdvertising(reconnect ? "disconnect" : "startup", reconnect);
+}
+
+void BLESerial::resumeAdvertising(ble_npl_event* event) {
+  auto* self = static_cast<BLESerial*>(ble_npl_event_get_arg(event));
+  if (!self) return;
+  const char* reason = self->advertisingRestartReason.exchange(nullptr);
+  if (reason) self->startAdvertising(reason);
+}
+
+bool BLESerial::startAdvertising(const char* reason, bool restart) {
+  if (!advertisingEnabled || !advertising || isConnected()) return false;
+
+  if (advertising->isAdvertising()) {
+    if (!restart) {
+      diagnostic(LOG_LEVEL_INFO, "INFO", "BLESerial: Advertising already active (%s).", reason);
+      return true;
+    }
+    if (!advertising->stop()) {
+      diagnostic(LOG_LEVEL_WARN, "WARN", "BLESerial: Advertising restart failed (%s): stop failed.", reason);
+      return false;
+    }
+    // NimBLE requires a separate event after a stop from the host task.
+    if (!advertisingEnabled) return false;
+    advertisingRestartReason = reason;
+    ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &advertisingRestartEvent);
+    return true;
+  }
+
+  const auto timing = advertisingTiming(mode);
+  const uint32_t deadline = discoveryDeadlineMs;
+  const int32_t remainingMs = static_cast<int32_t>(deadline - static_cast<uint32_t>(millis()));
+  if (deadline != 0 && remainingMs > 0) {
+    advertising->setMinInterval(timing.discoveryMin);
+    advertising->setMaxInterval(timing.discoveryMax);
+    if (advertising->start(remainingMs) && advertising->isAdvertising()) {
+      diagnostic(LOG_LEVEL_INFO, "INFO", "BLESerial: Discovery advertising active (%s, %ld ms remaining).",
+                 reason, static_cast<long>(remainingMs));
+      return true;
+    }
+    if (isConnected()) return true; // A peer can connect immediately after start.
+    diagnostic(LOG_LEVEL_WARN, "WARN", "BLESerial: Discovery advertising start failed (%s).", reason);
+  }
+
+  discoveryDeadlineMs = 0;
+  advertising->setMinInterval(timing.regularMin);
+  advertising->setMaxInterval(timing.regularMax);
+  if (advertising->start() && advertising->isAdvertising()) {
+    diagnostic(LOG_LEVEL_INFO, "INFO", "BLESerial: Regular advertising active (%s).", reason);
+    return true;
+  }
+  diagnostic(LOG_LEVEL_ERROR, "ERROR", "BLESerial: Regular advertising start failed (%s).", reason);
+  return false;
+}
+
 void BLESerial::applyPairingPolicy(bool restartAdvertising) {
   if (advertising == nullptr || !NimBLEDevice::isInitialized()) return;
 
@@ -1539,8 +1647,7 @@ void BLESerial::applyPairingPolicy(bool restartAdvertising) {
 
   if (!restartAdvertising || isConnected() || !advertising->isAdvertising()) return;
 
-  advertising->stop();
-  advertising->start();
+  startAdvertising("pairing policy", true);
 }
 
 // ===== BLESerial read/write/flush =============================================================

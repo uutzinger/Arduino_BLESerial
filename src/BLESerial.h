@@ -19,13 +19,16 @@
 #include "RingBuffer.h"
 #include <logger.h>
 
+#include <atomic>
 #include <NimBLEDevice.h>
 extern "C" {
   #ifdef USING_NIMBLE_ARDUINO_HEADERS
+    #include "nimble/nimble/include/nimble/nimble_npl.h"
     #include "nimble/nimble/host/include/host/ble_gap.h"      // ble_gap_* (conn params, PHY, DLE)
     #include "nimble/nimble/host/include/host/ble_hs_adv.h"   // BLE_HS_ADV_F_* flags for adv data
     #include "nimble/nimble/host/include/host/ble_hs.h"       // BLE_HS_EDONE for notivy backoff
   #else
+    #include "nimble/nimble_npl.h"
     #include "host/ble_gap.h"      // ble_gap_* (conn params, PHY, DLE)
     #include "host/ble_hs_adv.h"   // BLE_HS_ADV_F_* flags for adv data
     #include "host/ble_hs.h"       // BLE_HS_EDONE for notivy backoff
@@ -466,6 +469,10 @@ private:
   NimBLEAdvertising*      advertising = nullptr;
   NimBLEAdvertisementData advData;
   NimBLEAdvertisementData scanData;
+  std::atomic<bool>        advertisingEnabled{false};
+  std::atomic<uint32_t>    discoveryDeadlineMs{0};
+  std::atomic<const char*> advertisingRestartReason{nullptr};
+  ble_npl_event           advertisingRestartEvent{};
 
   // Static GAP handler
   static int gapEventHandler(struct ble_gap_event* ev, void* arg);
@@ -623,8 +630,11 @@ private:
   bool              shouldAllowUnbondedPeer() const;
   bool              shouldAcceptPeer(const NimBLEConnInfo& connInfo) const;
   void              refreshPasskey();
-  void              expirePairingWindowIfNeeded();
+  void              expirePairingWindowIfNeeded(bool restartAdvertising = true);
   void              applyPairingPolicy(bool restartAdvertising = true);
+  bool              startDiscovery(bool reconnect);
+  bool              startAdvertising(const char* reason, bool restart = false);
+  static void       resumeAdvertising(ble_npl_event* event);
   void              syncWhiteListFromBonds();
   void              cleanupAfterBeginFailure();
 
