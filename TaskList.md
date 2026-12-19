@@ -596,3 +596,32 @@ Examples:
     and LineReader host tests passed. The batching experiment was kept out of
     the library branch. Raw HCI capture on the test host is
     `/tmp/medibrick-release-att.btsnoop`.
+# transmit-stall recovery fix
+
+- [x] **High priority, release check.** Exercise task-mode BLE transmission
+  through a disconnect and reconnect on a dual-core ESP32 or ESP32-S3.
+  Build `examples/BLESerial_text_stress` from `test/targeted-notifications`
+  with `USE_TASK_PUMP = true`. Connect and subscribe, send `ble`, then
+  disconnect during a second burst. Reconnect without rebooting and check
+  for leftover rows before sending `?` and a fresh `ble` command.
+  - Bench result (user report): raised the sketch to 2,000 rows. The first
+    transfer completed without errors. The interrupted transfer ended with a
+    partial row 1636. No leftover rows arrived after reconnecting, `?`
+    returned help, and `ble` started a fresh transfer.
+  - Build reference: candidate source `b705375` (worktree at `7a1295f`).
+    The preceding ESP32-S3 build used Arduino ESP32 4.0.0 and NimBLE-Arduino
+    2.6.0 with task mode enabled in the sketch.
+  - Follow-up logs: USB and BLE reached row 1999 and printed the same footer
+    (`268070` bytes, `2000` rows, checksum `315AF7D4`). Both writers reported
+    `requested=268125 short=0`. The footer checksum is calculated by the
+    sketch before transmission. The excerpts do not contain a receiver-side
+    byte count or checksum.
+  - During the BLE run, ENOMEM backed off the send interval from 3739 to
+    3852 us. Final stats showed a subscribed link, an empty TX buffer and no
+    pending chunk. Cumulative stats showed 311 allocation retries, 4582
+    dropped TX bytes and one timeout across the test session, including the
+    intentional disconnect. The excerpts do not provide per-run deltas.
+- [ ] Capture additional release evidence. Record the exact board and confirm
+  `getPumpMode()` reports `Task` at startup. Repeat the busy disconnect with
+  USB `stats` captured before and after each run, and compare the raw BLE
+  capture against the expected row sequence and checksum.

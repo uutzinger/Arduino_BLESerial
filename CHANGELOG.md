@@ -1,4 +1,11 @@
 ## Changelog
+### 2.2.0
+
+- Use per-client NimBLE notification results to retry congestion and recover from TX stalls.
+- Clear queued TX when a connection ends so a new subscription starts clean.
+- Add `disconnectClient()` and polling-mode `discardPendingTx()` for firmware recovery.
+- Bench-tested on ESP32-C5 and with a 2,000-row ESP32-S3 task-mode reconnect test.
+
 - December 2026 version 2.1.0 — Added faster advertising at startup and after
   disconnect in Balanced, Fast, LongRange, and LowPower. Each mode returns to
   its regular advertising interval when its discovery window expires.
