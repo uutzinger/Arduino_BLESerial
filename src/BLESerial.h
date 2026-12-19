@@ -184,7 +184,8 @@ inline constexpr int            COOL_SUCCESS_REQUIRED           = 64;           
 inline constexpr uint32_t       ESCALATE_COOLDOWN_US            = 1000000;        // 1 s
 inline constexpr uint32_t       TIMEOUT_BACKOFF_NUM             = 6;              // ×1.20 on timeout
 inline constexpr uint32_t       TIMEOUT_BACKOFF_DEN             = 5;
-inline constexpr uint32_t       CONGESTION_RETRY_COOLDOWN_US    = 5000;
+inline constexpr uint32_t       CONGESTION_RETRY_COOLDOWN_US    = 20000;
+inline constexpr uint32_t       CONGESTION_RETRY_MAX_DELAY_US   = 200000;
 inline constexpr uint32_t       CONGESTION_PERSISTENCE_US       = 1000000;
 inline constexpr uint32_t       CONGESTION_WINDOW_RESET_US      = 2000000;
 inline constexpr uint32_t       CONGESTION_LOG_INTERVAL_US      = 1000000;
@@ -199,7 +200,7 @@ inline constexpr uint32_t       GUARD_NUM                       = 105;    // 105
 inline constexpr uint8_t        EMSGSIZE_RETRY_MAX              = 3;
 inline constexpr uint8_t        ETIMEOUT_RETRY_MAX              = 3;
 inline constexpr uint8_t        SOFTWARE_RETRY_MAX              = 3;
-inline constexpr uint8_t        RECOVER_RETRY_MAX               = 6;
+inline constexpr uint8_t        RECOVER_RETRY_MAX               = 16;
 
 // Notifications failures
 // inline constexpr uint8_t        MAX_SETVALUE_FAILS              = 3;
@@ -248,8 +249,8 @@ enum class PumpMode {
 
 enum class TxState{
   Waiting,    // Ring buffer empty or no connection
-  Staging,    // Take from buffer and Setvalue/Notify
-  Pending,    // Waiting for status Code
+  Staging,    // Peek from the buffer and submit a notification
+  Pending,    // Retained for source compatibility with the old pump
   Recovering, // Resend staged data
   Discarding  // Discard staged data
 };
@@ -288,6 +289,11 @@ enum class TxSuccess{
            // RX bytes ready (Stream contract)
   void     flush() override;                            
            // drain TX ring and in-flight frame to link, bounded by FLUSH_MAX_WAIT_MS
+  bool     disconnectClient();
+           // Request peer disconnect while keeping the BLE host and radio running.
+  bool     discardPendingTx();
+           // Foreground polling only, with the caller owning update() and writes.
+           // Discard queued TX and its staged notification without stopping BLE.
   int      readAvailable();                             
            // Alias to available()
   int      read() override;                             
@@ -551,7 +557,13 @@ private:
 
   // Notifications
   // size_t         setValueFailedCount = 0;
-  size_t            notifyFailedCount   = 0;
+  uint8_t           notifyFailedCount   = 0;
+  uint32_t          txSession           = 0; // protected by txMux
+  uint32_t          txStagedSession     = 0;
+  std::atomic<bool> txClosing{false};
+  volatile uint32_t txRetryCount        = 0;
+  volatile uint32_t txAllocFailures     = 0;
+  volatile int      txLastReject        = 0;
 
   // Buffers and flow control
   RingBuffer<uint8_t, 4096> rxBuf;         // 4k default, 8k for steady high rate, 2k for tight RAM
@@ -564,7 +576,6 @@ private:
   volatile bool     txLocked          = false; // prevent producers when high water reached
   // TX book-keeping
   volatile uint32_t lastTxUs          = 0;
-  volatile TxSuccess txSuccess        = TxSuccess::NotSet;
   volatile size_t   bytesTx           = 0;
   volatile size_t   txDrops           = 0;
 
@@ -635,6 +646,10 @@ private:
   bool              startDiscovery(bool reconnect);
   bool              startAdvertising(const char* reason, bool restart = false);
   static void       resumeAdvertising(ble_npl_event* event);
+  TxState           sendStagedNotification();
+  void              invalidateTxSession(); // caller holds txMux
+  size_t            enqueueTx(const uint8_t* data, size_t size, uint32_t session);
+  void              updatePacingAfterSuccess();
   void              syncWhiteListFromBonds();
   void              cleanupAfterBeginFailure();
 

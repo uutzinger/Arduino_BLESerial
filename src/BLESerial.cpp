@@ -16,14 +16,24 @@
 
 #ifdef USING_NIMBLE_ARDUINO_HEADERS
   #include "nimble/porting/nimble/include/nimble/nimble_port.h"
+  #include "nimble/nimble/host/include/host/ble_gatt.h"
+  #include "nimble/nimble/host/include/host/ble_hs_mbuf.h"
 #else
   #include "nimble/nimble_port.h"
+  #include "host/ble_gatt.h"
+  #include "host/ble_hs_mbuf.h"
 #endif
 
 #ifdef ARDUINO_ARCH_ESP32
   TaskHandle_t BLESerial::rssiTaskHandle = nullptr;
   TaskHandle_t BLESerial::txTaskHandle   = nullptr;
 #endif
+
+// Give the host/controller time to recycle buffers between retries.
+static uint32_t notificationRetryDelayUs(uint8_t retries) {
+  const unsigned shift = retries ? std::min<unsigned>(retries - 1, 4) : 0;
+  return std::min(CONGESTION_RETRY_COOLDOWN_US << shift, CONGESTION_RETRY_MAX_DELAY_US);
+}
 
 // === Code Names ===
 static const char *hsCodeName(int code) {
@@ -141,10 +151,12 @@ public:
     // Peer address as string
     s.peerAddr        = connInfo.getAddress().toString();
 
+    TX_CRITICAL_ENTER(&s);
     s.deviceConnected = true;
+    s.connHandle = connInfo.getConnHandle();
+    TX_CRITICAL_EXIT(&s);
     s.discoveryDeadlineMs = 0;
     s.expirePairingWindowIfNeeded();
-    s.connHandle      = connInfo.getConnHandle();
     s.linkEncrypted   = connInfo.isEncrypted();
     s.mtu             = connInfo.getMTU();
     s.probing         = false;
@@ -291,9 +303,12 @@ public:
     auto &s = *owner;
 
     // Link down
+    TX_CRITICAL_ENTER(&s);
     s.deviceConnected   = false;
     s.clientSubscribed  = false;
     s.connHandle        = BLE_HS_CONN_HANDLE_NONE;
+    s.invalidateTxSession();
+    TX_CRITICAL_EXIT(&s);
     s.linkEncrypted     = false;
 
     // Reset PHY state and conservative LL timing defaults
@@ -346,13 +361,6 @@ public:
     s.lastCongestionLogUs = 0;
     s.resetCongestionWindow();
 
-    // Reset MTU/chunk/EBADDATA counters; drop any staged frame
-    TX_CRITICAL_ENTER(&s);
-    s.txSuccess         = TxSuccess::NotSet;
-    s.pendingLen        = 0;
-    s.lastTxUs          = 0;
-    TX_CRITICAL_EXIT(&s);
-
     s.updateTxTiming(true);
     // computes txChunkSize
     // minSendIntervalUS
@@ -362,7 +370,6 @@ public:
     // probing/backoff state reset
 
     #ifdef ARDUINO_ARCH_ESP32
-      s.suspendTxTask();
       s.suspendRSSITask();
     #endif
 
@@ -579,118 +586,8 @@ class BLESerial::TxCallbacks : public NimBLECharacteristicCallbacks
 public:
   explicit TxCallbacks(BLESerial *owner) : owner(owner) {}
 
-  // After notification, success and error handling
-  // ============================================================================================
-  void onStatus(NimBLECharacteristic *ch, int code) override {
-  /*
-    When code is not success or done:
-      payload did not enter controller mbuf queue
-      we need to resend chunk
-      errors do not result in partial data sent
-
-    Status codes:
-      0                       → Success (notification queued/sent).
-      14 (BLE_HS_EDONE)       → Success for indication (confirmation received).
-      1  (BLE_HS_EAGAIN)      → Temporary failure, retry later.
-      2  (BLE_HS_EALREADY)    → Operation already in progress or completed.
-      3  (BLE_HS_EINVAL)      → Invalid parameters.
-      4  (BLE_HS_EMSGSIZE)    → Payload too big for context. (For notifies you should already be ≤ MTU−3.)
-      5  (BLE_HS_ENOENT)      → No such entry.
-      6  (BLE_HS_ENOMEM)      → Out of buffers / resource exhaustion. You’re sending faster than the stack can drain, or mbufs are tight. Back off or throttle.
-      7  (BLE_HS_ENOTCONN)    → No open connection with the specified handle.
-      8  (BLE_HS_ENOTSUP)     → Not supported.
-      9  (BLE_HS_EAPP)        → Application error, callback behaved unexpectedly.
-      10 (BLE_HS_EBADDATA)    → Malformed data. Command from peer is invalid.
-      11 (BLE_HS_EOS)         → Mynewt operating system error.
-      12 (BLE_HS_ECONTROLLER) → Controller error, event invalid..
-      13 (BLE_HS_ETIMEOUT)    → Operation timed out.
-      15 (BLE_HS_EBUSY)       → Another LL/GATT procedure is in progress; try again later.
-      16 (BLE_HS_EREJECT)     → Operation rejected.
-      17 (BLE_HS_EUNKNOWN)    → Unknown error.
-      18 (BLE_HS_EROLE)       → Role error.
-      19 (BLE_HS_ETIMEOUT_HCI)→ HCI request timed out; controller unresponsive.
-      20 (BLE_HS_ENOMEM_EVT)  → Controller failed to send event due to memory exhaustion.
-      21 (BLE_HS_ENOADDR)     → No valid address.
-      22 (BLE_HS_ENOTSYNCED)  → Host not synced with controller yet.
-      23 (BLE_HS_EAUTHEN)     → Authentication failed.
-      24 (BLE_HS_EAUTHOR)     → Authorization failed.
-      25 (BLE_HS_EENCRYPT)    → Encryption failed.
-      26 (BLE_HS_EENCRYPT_KEY_SZ) → Encryption key size insufficient.
-      27 (BLE_HS_ESTORE_CAP)  → Storage capacity exceeded.
-      28 (BLE_HS_ESTORE_FAIL) → Storage operation failed.
-      29 (BLE_HS_EPREEMPTED)  → Operation preempted.
-      30 (BLE_HS_EDISABLED)   → Feature disabled.
-      31 (BLE_HS_ESTALLED)    → Operation stalled.
-
-      === Success ===
-      code == 0 || code == BLE_HS_EDONE
-
-      === Payload-related ===
-      Buffer too small / chunk too big.
-      -> modify payload before retrying.
-      code == BLE_HS_EMSGSIZE);
-
-      === Retryable "backpressure" / congestion ===
-      temporary resource exhaustion
-      -> retry same payload later with backoff.
-      code == BLE_HS_EAGAIN    ||  // temporary; try again
-      code == BLE_HS_EALREADY  ||  // other proc already in progress
-      code == BLE_HS_EBUSY     ||  // cannot perform until proc completes
-      code == BLE_HS_ENOMEM    ||  // host out of mbufs
-      code == BLE_HS_ENOMEM_EVT);  // controller couldn’t send event
-
-      === Timeouts (maybe retry a few times, then treat as fatal) ===
-      -> retry a few times, then treat as fatal
-      code == BLE_HS_ETIMEOUT ||
-      code == BLE_HS_ETIMEOUT_HCI);
-
-      === Link gone / OS-level fatal ===
-      teardown connection, clean up
-      -> do not retry
-      code == BLE_HS_ENOTCONN ||  // link closed
-      code == BLE_HS_EOS);        // Mynewt OS error
-
-      === Local bug / invalid state / non-retryable ===
-      -> do not retry
-      software bug / invalid state
-      code == BLE_HS_EINVAL      ||  // bad args / state
-      code == BLE_HS_EAPP        ||  // your callback misbehaved
-      code == BLE_HS_EBADDATA    ||  // peer command invalid (protocol bad)
-      code == BLE_HS_ECONTROLLER ||  // controller event invalid
-      code == BLE_HS_EUNKNOWN);      // catch-all unexpected
-  */
-
-    if (!owner) return;
-    auto &s = *owner;
-
-    TX_CRITICAL_ENTER(&s);
-    s.onStatusCode = code;
-    if (isOkOrDone(code)) {
-      s.txSuccessCount = s.txSuccessCount + 1u;
-      s.txSuccess = TxSuccess::Success;
-    } else if (isMsgSize(code)) {
-      s.msgSizeCount = s.msgSizeCount + 1u;
-      s.txSuccess = TxSuccess::MessageSizeTooBig;
-    } else if (isCongestion(code)) {
-      s.congestionCount = s.congestionCount + 1u;
-      s.txSuccess = TxSuccess::Congestion;
-    } else if (isTimeout(code)) {
-      s.timeoutCount = s.timeoutCount + 1u;
-      s.txSuccess = TxSuccess::Timeout;
-    } else if (isDisconnectedOrEOS(code)) {
-      s.disconnectCount = s.disconnectCount + 1u;
-      s.txSuccess = TxSuccess::Disconnected;
-    } else if (isSoftwareError(code)){
-      s.softwareErrorCount = s.softwareErrorCount + 1u;
-      s.txSuccess = TxSuccess::SoftwareError;
-    } else {
-      s.unclassifiedCount = s.unclassifiedCount + 1u;
-      s.txSuccess = TxSuccess::Unclassified;
-    }
-    TX_CRITICAL_EXIT(&s);
-  }
-  // end of onStatus ---------------------------------------------------------------------------------
-  // ============================================================================================
+  // The targeted host call accounts for each result directly. NimBLE may
+  // still emit a status callback inline, which must not consume any bytes.
 
   // After subscription status changes
   // ============================================================================================
@@ -698,9 +595,16 @@ public:
     if (!owner) return;
     auto &s = *owner;
 
-    bool notify        = (subValue & 0x0001);
-    bool indicate      = (subValue & 0x0002);
+    const bool notify = (subValue & 0x0001) != 0;
+    const bool indicate = (subValue & 0x0002) != 0;
+    TX_CRITICAL_ENTER(&s);
+    if (connInfo.getConnHandle() != s.connHandle) {
+      TX_CRITICAL_EXIT(&s);
+      return;
+    }
     s.clientSubscribed = notify || indicate;
+    if (!s.clientSubscribed) s.invalidateTxSession();
+    TX_CRITICAL_EXIT(&s);
 
     if (logGetLevel() <= LOG_LEVEL_INFO) {
       std::string uuid = ch->getUUID().toString();
@@ -723,54 +627,6 @@ public:
 private:
   BLESerial *owner;
 
-  // === Success ===
-  static inline bool isOkOrDone(int code) {
-    return (code == 0 || code == BLE_HS_EDONE);
-  }
-
-  // === Payload-related ===
-  // -> modify payload before retrying.
-  static inline bool isMsgSize(int code) {
-    // Buffer too small / chunk too big.
-    return (code == BLE_HS_EMSGSIZE);
-  }
-
-  // === Retryable "backpressure" / congestion ===
-  // -> retry same payload later with backoff.
-  // temporary resource exhaustion
-  static inline bool isCongestion(int code) {
-    return (code == BLE_HS_EAGAIN    ||  // temporary; try again
-            code == BLE_HS_EALREADY  ||  // other proc already in progress
-            code == BLE_HS_EBUSY     ||  // cannot perform until proc completes
-            code == BLE_HS_ENOMEM    ||  // host out of mbufs
-            code == BLE_HS_ENOMEM_EVT);  // controller couldn’t send event
-  }
-
-  // === Link gone / OS-level fatal ===
-  // -> do not retry
-  // teardown connection, clean up
-  static inline bool isDisconnectedOrEOS(int code) {
-    return (code == BLE_HS_ENOTCONN ||  // link closed
-            code == BLE_HS_EOS);       // Mynewt OS error
-  }
-
-  // === Timeouts (maybe retry a few times, then treat as fatal) ===
-  // -> retry a few times, then treat as fatal
-  static inline bool isTimeout(int code) {
-    return (code == BLE_HS_ETIMEOUT ||
-            code == BLE_HS_ETIMEOUT_HCI);
-  }
-
-  // === Local bug / invalid state / non-retryable ===
-  // -> do not retry
-  // software bug / invalid state
-  static inline bool isSoftwareError(int code) {
-    return (code == BLE_HS_EINVAL      ||  // bad args / state
-            code == BLE_HS_EAPP        ||  // your callback misbehaved
-            code == BLE_HS_EBADDATA    ||  // peer command invalid (protocol bad)
-            code == BLE_HS_ECONTROLLER ||  // controller event invalid
-            code == BLE_HS_EUNKNOWN);      // catch-all unexpected
-  }
 }; // end of TxCallbacks ========================================================================
 
 // ==============================================================================================
@@ -1417,9 +1273,9 @@ void BLESerial::end()
 
   // Reset pacing/timing
   TX_CRITICAL_ENTER(this); // ----------------
+  invalidateTxSession();
   txState            = TxState::Waiting;
   txLocked           = false;
-  txSuccess          = TxSuccess::NotSet;
   onStatusCode       = 0;
   pendingLen         = 0;
   lastTxUs           = 0;
@@ -1451,10 +1307,6 @@ void BLESerial::end()
   // probing/backoff state reset
 
   // Drain buffers
-  // TX: drop any queued bytes
-  size_t txUsed = txBuf.available();
-  if (txUsed) txBuf.consume(txUsed);
-
   // RX: pop until empty
   uint8_t b;
   while (rxBuf.pop(b) == 1) { /* discard */ }
@@ -1733,9 +1585,36 @@ void BLESerial::flush() {
   }
 }
 
+bool BLESerial::disconnectClient() {
+  const uint16_t handle = connHandle;
+  return !server || handle == BLE_HS_CONN_HANDLE_NONE || server->disconnect(handle);
+}
+
+void BLESerial::invalidateTxSession() {
+  ++txSession;
+  txDrops += txBuf.consume(txBuf.available());
+  pendingLen = 0;
+  txLocked = false;
+  txClosing = false;
+  notifyFailedCount = 0;
+  emsgSizeRetries = 0;
+  timeoutRetries = 0;
+  softwareRetries = 0;
+}
+
+bool BLESerial::discardPendingTx() {
+  if (pumpMode != PumpMode::Polling) return false;
+
+  TX_CRITICAL_ENTER(this);
+  invalidateTxSession();
+  txState = TxState::Waiting;
+  TX_CRITICAL_EXIT(this);
+  return true;
+}
+
 // Is write queue available to receive data?
 bool BLESerial::writeReady() const {
-  return (!txLocked && isSubscribed());
+  return (!txLocked && !txClosing && isSubscribed());
 }
 
 // Write single byte
@@ -1748,113 +1627,58 @@ size_t BLESerial::write(const uint8_t *p, size_t n) {
   return writeTimeout(p, n, writeTimeoutMs);
 }
 
-// Non-blocking write single byte
-size_t BLESerial::writeNonBlocking(uint8_t b) {
-  if (!isSubscribed()) return 0; // no client subscribed, nothing will drain
-
-  // Respect high-water lock; only unlock once below lowWater
-  if (txLocked) {
-    if (txBuf.available() <= lowWater) {
-      txLocked = false;
-    } else {
-      return 0;
+// Insert only while the caller's subscription is still current.
+size_t BLESerial::enqueueTx(const uint8_t* data, size_t size, uint32_t session) {
+  TX_CRITICAL_ENTER(this);
+  size_t pushed = 0;
+  if (session == txSession && isSubscribed() && !txClosing) {
+    if (txLocked && txBuf.available() <= lowWater) txLocked = false;
+    if (!txLocked) {
+      pushed = txBuf.push(data, size, false);
+      if (txBuf.available() >= highWater) txLocked = true;
     }
   }
-
-  // Push single byte
-  size_t pushed = txBuf.push(&b, 1, false);
-
-  if (pushed) {
-    // Adjust lock state after push
-    if (txBuf.available() >= highWater) txLocked = true;
-    #ifdef ARDUINO_ARCH_ESP32
-      // Wake up TX task if in task mode
-      if (pumpMode == PumpMode::Task && txState!=TxState::Pending)
-        wakeTxTask();
-    #endif
-  }
-
+  TX_CRITICAL_EXIT(this);
+#ifdef ARDUINO_ARCH_ESP32
+  if (pushed && pumpMode == PumpMode::Task) wakeTxTask();
+#endif
   return pushed;
 }
 
-// Non-blocking write n bytes
-size_t BLESerial::writeNonBlocking(const uint8_t *p, size_t n) {
-  if (!p || n == 0) return 0;
-
-  if (!isSubscribed()) return 0; // no client subscribed, nothing will drain
-
-  if (txLocked) {
-    if (txBuf.available() <= lowWater) {
-      txLocked = false;
-    } else {
-      return 0;
-    }
-  }
-
-  const size_t pushed = txBuf.push(p, n, false);
-
-  if (pushed) {
-    if (txBuf.available() >= highWater) txLocked = true;
-    #ifdef ARDUINO_ARCH_ESP32
-      if (pumpMode == PumpMode::Task && txState!=TxState::Pending)
-        wakeTxTask();
-    #endif
-  }
-  return pushed;
+size_t BLESerial::writeNonBlocking(uint8_t byte) {
+  return writeNonBlocking(&byte, 1);
 }
 
-// Write n bytes with timeout
-size_t BLESerial::writeTimeout(const uint8_t *p, size_t n, uint32_t timeoutMs) {
-  // blocking write with timeout, returns number of bytes written
-  // ensure all bytes are queued or timeout expires
-  if (!p || n == 0) return 0;
+size_t BLESerial::writeNonBlocking(const uint8_t* data, size_t size) {
+  if (!data || size == 0) return 0;
+  TX_CRITICAL_ENTER(this);
+  const uint32_t session = txSession;
+  TX_CRITICAL_EXIT(this);
+  return enqueueTx(data, size, session);
+}
+
+size_t BLESerial::writeTimeout(const uint8_t* data, size_t n, uint32_t timeoutMs) {
+  if (!data || n == 0) return 0;
   const uint32_t endAt = millis() + timeoutMs;
-  const bool wasSubscribed = isSubscribed();
+  TX_CRITICAL_ENTER(this);
+  const uint32_t session = txSession;
+  const bool wasSubscribed = isSubscribed() && !txClosing;
+  TX_CRITICAL_EXIT(this);
   size_t pushed = 0;
 
-  while (pushed < n && isSubscribed()) {
-    // Respect staged/in-flight frames: wait until they clear
-    if (txLocked) {
-      if (txBuf.available() <= lowWater) {
-        txLocked = false; // unlock and allow write(s)
-      } else {
-        if ((int32_t)(millis() - endAt) >= 0) break; // timeout
-        #ifdef ARDUINO_ARCH_ESP32
-          if (pumpMode == PumpMode::Polling) {
-            pumpTx();
-          } else if (isSubscribed() && txState != TxState::Pending) {
-            wakeTxTask();
-          }
-        #else
-          pumpTx();
-        #endif
-        delay(1);
-        continue;
-      }
-    }
-
-    size_t s = txBuf.push(p + pushed, n - pushed, false);
-    pushed += s;
-
-    // After push, buffer only grows: check high-water lock
-    if (txBuf.available() >= highWater) txLocked = true;
-    if (pushed == n) break;
-
-    #ifdef ARDUINO_ARCH_ESP32
-      if (pumpMode == PumpMode::Polling) {
-        pumpTx();
-      } else if (isSubscribed() && txState != TxState::Pending) {
-        wakeTxTask();
-      }
-    #else
-      pumpTx();
-    #endif
-
-    if ((int32_t)(millis() - endAt) >= 0) break; // timeout
+  while (pushed < n && wasSubscribed) {
+    pushed += enqueueTx(data + pushed, n - pushed, session);
+    TX_CRITICAL_ENTER(this);
+    const bool sameSession = session == txSession && isSubscribed() && !txClosing;
+    TX_CRITICAL_EXIT(this);
+    if (pushed == n || !sameSession) break;
+#ifdef ARDUINO_ARCH_ESP32
+    if (pumpMode == PumpMode::Polling) pumpTx();
+#else
+    pumpTx();
+#endif
+    if ((int32_t)(millis() - endAt) >= 0) break;
     delay(1);
-
-    // After wait (no push), buffer likely shrank: check low-water unlock
-    if (txBuf.available() <= lowWater) txLocked = false;
   }
 
   if (wasSubscribed && pushed < n) {
@@ -2042,6 +1866,12 @@ void BLESerial::printStats(Stream &out) {
   out.print(rxDrops);
   out.print(F("\r\n"));
 
+  out.print(F("  TX submits: accepted=")); out.print(txSuccessCount);
+  out.print(F(" retries=")); out.print(txRetryCount);
+  out.print(F(" alloc_fail=")); out.print(txAllocFailures);
+  out.print(F(" last_reject=")); out.print(txLastReject);
+  out.print(F("\r\n"));
+
   // Error counters
   out.print(F("  Errors: "));
   out.print(F(" Message Size="));  out.print(msgSizeCount);
@@ -2059,6 +1889,9 @@ void BLESerial::clearStats() {
   bytesTx            = 0;
   txDrops            = 0;
   txSuccessCount     = 0;
+  txRetryCount       = 0;
+  txAllocFailures    = 0;
+  txLastReject       = 0;
   congestionCount    = 0;
   timeoutCount       = 0;
   disconnectCount    = 0;
@@ -2113,15 +1946,18 @@ void BLESerial::update() {
 
 void BLESerial::pumpTx() {
   // Skip if not subscribed or no TX characteristic available; avoids dropping popped data
-  if (!isSubscribed() || txChar == nullptr) return;
+  if (!isSubscribed() || txClosing || txChar == nullptr) return;
 
-  if (txState == TxState::Staging) {
+  if (txState == TxState::Staging || txState == TxState::Recovering) {
     // Throttle sending
     uint32_t now = micros();
     uint32_t elapsed = (uint32_t)(now - lastTxUs);
-    if (elapsed >= sendIntervalUs) {
-      advanceTxStateMachine();
+    const uint32_t sendInterval = sendIntervalUs;
+    const uint32_t interval = txState == TxState::Recovering
+      ? std::max(sendInterval, notificationRetryDelayUs(notifyFailedCount)) : sendInterval;
+    if (elapsed >= interval) {
       lastTxUs = now;
+      advanceTxStateMachine();
     }
   } else {
     advanceTxStateMachine();
@@ -2150,19 +1986,22 @@ void BLESerial::pumpTxTask(void *arg) {
     }
 
     // Spin while subsribed
-    while (s.isSubscribed() && (s.txChar != nullptr)) {
+    while (s.isSubscribed() && !s.txClosing && (s.txChar != nullptr)) {
 
       // Break if no data and we're in Waiting
       if (s.txState == TxState::Waiting && s.txBuf.available() == 0) {
         break;
       }
 
-      if (s.txState == TxState::Staging) {
+      if (s.txState == TxState::Staging || s.txState == TxState::Recovering) {
         // Throttle sending
         uint32_t now = micros();
         uint32_t elapsed = (uint32_t)(now - s.lastTxUs);
-        if (elapsed < s.sendIntervalUs) {
-          uint32_t remainUs = s.sendIntervalUs - elapsed;
+        const uint32_t sendInterval = s.sendIntervalUs;
+        const uint32_t interval = s.txState == TxState::Recovering
+          ? std::max(sendInterval, notificationRetryDelayUs(s.notifyFailedCount)) : sendInterval;
+        if (elapsed < interval) {
+          uint32_t remainUs = interval - elapsed;
           // Diagnostic: if we are waiting but have an EAPP retry pending, log timing context
           if (remainUs < TASK_DELAY_THRESHOLD_US) {
             // Sub-ms gap: micro sleep (cooperative)
@@ -2558,173 +2397,102 @@ BLESerial::TxState BLESerial::txWaiting(){
   return TxState::Waiting;
 }
 
-BLESerial::TxState  BLESerial::txStaging() {
-  // Stage the next chunk by peeking into pending buffer.
+BLESerial::TxState BLESerial::txStaging() {
+  TX_CRITICAL_ENTER(this);
+  txStagedSession = txSession;
+  pendingLen = txBuf.peek(pending, txChunkSize);
+  TX_CRITICAL_EXIT(this);
+  return sendStagedNotification();
+}
 
-  size_t avail = txBuf.available();
-  if (avail == 0) return TxState::Waiting;
+BLESerial::TxState BLESerial::txPending() {
+  // The targeted send has an immediate result and never enters Pending.
+  return TxState::Waiting;
+}
 
-  size_t toSend = (txChunkSize <= avail) ? txChunkSize : avail;
-  pendingLen = txBuf.peek(pending, toSend);
+BLESerial::TxState BLESerial::txRecovering() {
+  return sendStagedNotification();
+}
 
-  if (pendingLen == 0) return TxState::Waiting;
+BLESerial::TxState BLESerial::sendStagedNotification() {
+  TX_CRITICAL_ENTER(this);
+  const uint32_t session = txStagedSession;
+  const uint16_t handle = connHandle;
+  const size_t length = pendingLen;
+  const bool ready = session == txSession && length && isSubscribed() &&
+                     !txClosing && txChar && handle != BLE_HS_CONN_HANDLE_NONE;
+  const uint16_t attribute = ready ? txChar->getHandle() : 0;
+  TX_CRITICAL_EXIT(this);
+  if (!ready) return TxState::Waiting;
 
-  // If characteristic vanished unexpectedly
-  if (!txChar) {
-    diagnostic(LOG_LEVEL_ERROR, "ERROR", "BLESerial: TX characteristic went missing during staging.");
+  // A custom notification owns its mbuf on both success and failure. NimBLE
+  // can emit its status inline, so the host call must run outside txMux.
+  auto* packet = ble_hs_mbuf_from_flat(pending, length);
+  TX_CRITICAL_ENTER(this);
+  const bool current = session == txSession && handle == connHandle && isSubscribed() && !txClosing;
+  TX_CRITICAL_EXIT(this);
+  if (!current) {
+    if (packet) os_mbuf_free_chain(packet);
     return TxState::Waiting;
   }
+  const bool allocationFailed = packet == nullptr;
+  const int result = allocationFailed ? BLE_HS_ENOMEM : ble_gatts_notify_custom(handle, attribute, packet);
 
-  TX_CRITICAL_ENTER(this); // ----------------
-  txSuccess = TxSuccess::NotSet; // clear prior success state
-  TX_CRITICAL_EXIT(this); // ----------------
-
-  // Set value (NimBLE copies internally)
-  // if (!txChar->setValue(pending, pendingLen)) {
-  //   // setValue failed
-  //   setValueFailedCount++;
-  //   if (setValueFailedCount >= MAX_SETVALUE_FAILS) {
-  //     // Too many failures: assume char is broken
-  //     diagnostic(LOG_LEVEL_ERROR, "ERROR", "BLESerial: TX characteristic setValue() failed repeatedly, discarding.");
-  //     return TxState::Discarding;
-  //   } else {
-  //     diagnostic(LOG_LEVEL_ERROR, "ERROR", "BLESerial: TX setValue() failed.");
-  //   }
-  //   return TxState::Staging;
-  // }
-
-  txChar->setValue(pending, pendingLen);
-
-  // Notify (attempt transmission)
-  if (!txChar->notify()) {
-    // Notify failed
-    notifyFailedCount++;
-    if (notifyFailedCount > MAX_NOTIFY_FAILS) {
-      diagnostic(LOG_LEVEL_ERROR, "ERROR", "BLESerial: TX notify() failed repeatedly. Discarding.");
-      return TxState::Discarding ;
-    } else {
-      diagnostic(LOG_LEVEL_WARN, "WARN", "BLESerial: TX notify() failed.");
-      return TxState::Recovering; // notify again later
-    }
+  TX_CRITICAL_ENTER(this);
+  if (session != txSession || handle != connHandle || !isSubscribed() || txClosing) {
+    TX_CRITICAL_EXIT(this);
+    return TxState::Waiting;
   }
-  return TxState::Pending;
-} // end stageTx
+  if (result == 0) {
+    txBuf.consume(length);
+    bytesTx += length;
+    ++txSuccessCount;
+    pendingLen = 0;
+    notifyFailedCount = 0;
+    emsgSizeRetries = 0;
+    timeoutRetries = 0;
+    discardStreak = 0;
+    if (txBuf.available() <= lowWater) txLocked = false;
+    TX_CRITICAL_EXIT(this);
+    updatePacingAfterSuccess();
+    return TxState::Staging;
+  }
 
-BLESerial::TxState  BLESerial::txPending() {
-  // Check if previous notify was successful
-  //   and handle errors accordingly
-
-  // setValueFailedCount = 0; // reset setValue failure counter
-  notifyFailedCount = 0; // reset notify failure counter
-
-  TxSuccess status;
-  TX_CRITICAL_ENTER(this); // ----------------
-  status    = txSuccess;
-  txSuccess = TxSuccess::NotSet;    // consume the status atomically
-  TX_CRITICAL_EXIT(this); // ----------------
-
-  switch (status)
-  {
-    case TxSuccess::NotSet:
-      // still waiting for status
-      onNotSet();
-      return TxState::Pending; // return to itself
-
-    case TxSuccess::Success:
-      onTxSuccess();
-      return TxState::Staging;
-
-    case TxSuccess::MessageSizeTooBig:
+  onStatusCode = txLastReject = result;
+  if (allocationFailed) ++txAllocFailures;
+  const bool congestion = result == BLE_HS_EAGAIN || result == BLE_HS_EALREADY ||
+                          result == BLE_HS_EBUSY || result == BLE_HS_ENOMEM ||
+                          result == BLE_HS_ENOMEM_EVT;
+  const bool smaller = result == BLE_HS_EMSGSIZE && txChunkSize > MIN_CHUNKSIZE;
+  if (congestion) ++congestionCount;
+  else if (result == BLE_HS_EMSGSIZE) ++msgSizeCount;
+  else if (result == BLE_HS_ENOTCONN || result == BLE_HS_EOS) ++disconnectCount;
+  else if (result == BLE_HS_ETIMEOUT || result == BLE_HS_ETIMEOUT_HCI) ++timeoutCount;
+  else if (result == BLE_HS_EINVAL || result == BLE_HS_EAPP || result == BLE_HS_EBADDATA ||
+           result == BLE_HS_ECONTROLLER || result == BLE_HS_EUNKNOWN) ++softwareErrorCount;
+  else ++unclassifiedCount;
+  if ((congestion || smaller) && notifyFailedCount < RECOVER_RETRY_MAX) {
+    ++notifyFailedCount;
+    ++txRetryCount;
+    TX_CRITICAL_EXIT(this);
+    if (smaller) {
       onMessageTooBig();
-      return TxState::Staging; // stage with new smaller size
-
-    case TxSuccess::Congestion:
-      onCongestion();
-      return TxState::Recovering; // resend staged data
-
-    case TxSuccess::Timeout:
-      onTimeout();
-      return TxState::Recovering; // resend staged data
-
-    case TxSuccess::Disconnected:
-      onDisconnected();
-      return TxState::Waiting; // go idle
-
-    case TxSuccess::SoftwareError:
-      onSoftwareError();
-      return TxState::Discarding; // discard this chunk
-
-    default:
-    case TxSuccess::Unclassified:
-      onUnclassified();
-      return TxState::Staging; // take from buffer and Setvalue/Notify again
-
-  }
-} // end txPending
-
-BLESerial::TxState  BLESerial::txRecovering() {
-  // To recover we need to simply appply notification again
-  // the data was already staged with setValue() previously
-
-  // If characteristic vanished unexpectedly
-  if (txChar == nullptr) {
-    diagnostic(LOG_LEVEL_ERROR, "ERROR", "BLESerial: TX characteristic missing during recovery.");
-    return TxState::Waiting;
-  }
-
-  // Cooldown after congestion before re-notify
-  uint32_t nowUs = (uint32_t)micros();
-  if (lastCongestionAtUs && (nowUs - lastCongestionAtUs) < CONGESTION_RETRY_COOLDOWN_US) {
-    #ifdef ARDUINO_ARCH_ESP32
-      if (pumpMode == PumpMode::Task) vTaskDelay(pdMS_TO_TICKS(1));
-      else delayMicroseconds(250);
-    #else
-      delayMicroseconds(250);
-    #endif
-  }
-
-  // Bounded backoff retries for transient congestion (EAGAIN/EBUSY)
-  // - For Polling mode: short micro sleep to avoid tight re-notify loops
-  // - For Task mode: let the task scheduler run; no busy-wait
-  // - Retry count capped by RECOVER_RETRY_MAX to avoid livelock
-
-  if (notifyFailedCount < RECOVER_RETRY_MAX) {
-    // Cooperative delay depending on pump mode
-    #ifdef ARDUINO_ARCH_ESP32
-    if (pumpMode == PumpMode::Polling) {
-      // Sleep ~250–750us with tiny jitter
-      uint32_t jitter = 250u + (uint32_t)random(0, 500);
-      delayMicroseconds(jitter);
-    } else {
-      // Task mode: yield a tick if we’re hammering notify()
-      vTaskDelay(pdMS_TO_TICKS(1));
+      return TxState::Staging;
     }
-    #else
-    // Portable polling path: micro sleep
-    uint32_t jitter = 250u + (uint32_t)random(0, 500);
-    delayMicroseconds(jitter);
-    #endif
-  }
-
-  // Try to notify again
-  if (!txChar->notify()) {
-    notifyFailedCount++;
-    // If we have exceeded bounded retries, discard this staged chunk
-    if (notifyFailedCount >= RECOVER_RETRY_MAX) {
-      diagnostic(LOG_LEVEL_WARN, "WARN", "BLESerial: TX notify() failed %u times in recovery; discarding.",
-           (unsigned)notifyFailedCount);
-      return TxState::Discarding;
-    }
-    // Otherwise keep recovering (will re-enter with bounded backoff)
-    diagnostic(LOG_LEVEL_WARN, "WARN", "BLESerial: TX notify() failed in recovery (retry %u/%u).",
-         (unsigned)notifyFailedCount, (unsigned)RECOVER_RETRY_MAX);
+    onCongestion();
     return TxState::Recovering;
   }
 
-  // Success: reset counter and proceed to wait for status
-  notifyFailedCount = 0;
-  return TxState::Pending;
-} // end txRecovering
+  // An abandoned chunk may end inside a serial record. Quarantine this
+  // subscription and clear its queue before a new peer can receive any tail.
+  invalidateTxSession();
+  txClosing = true;
+  TX_CRITICAL_EXIT(this);
+  diagnostic(LOG_LEVEL_WARN, "WARN", "BLESerial: TX rejected (%s), closing the stalled session.",
+             hsCodeName(result));
+  if (server && connHandle == handle && result != BLE_HS_ENOTCONN) server->disconnect(handle);
+  return TxState::Waiting;
+}
 
 BLESerial::TxState  BLESerial::txDiscarding() {
   // consume staged data without sending
@@ -2776,7 +2544,7 @@ BLESerial::TxState  BLESerial::txDiscarding() {
 // ==============================================================================================
 
 // === Response handlers for txStatus ===========================================================
-// These handlers are called from txPending() based on the txSuccess code set by the tx callback
+// Pacing and recovery handlers for transmit results
 
 // --- No Response Yet ---------------------------------
 // ---------------------------------------------------------------
@@ -2798,23 +2566,20 @@ void BLESerial::onNotSet(){
 // ---------------------------------------------------------------
 //
 // Update txLock, initiate and handle probes
-void BLESerial::onTxSuccess(){
-
-  // 1) consume staged data from buffer
-  txBuf.consume(pendingLen);
-  {
-    TX_CRITICAL_ENTER(this); // ---------------------
-    bytesTx        += pendingLen;
-    pendingLen      = 0;
-    emsgSizeRetries = 0;
-    timeoutRetries  = 0;
-    discardStreak   = 0;
-    TX_CRITICAL_EXIT(this); // ---------------------
-  }
-
-  // Update Tx lock
+void BLESerial::onTxSuccess() {
+  TX_CRITICAL_ENTER(this);
+  bytesTx += txBuf.consume(pendingLen);
+  pendingLen = 0;
+  notifyFailedCount = 0;
+  emsgSizeRetries = 0;
+  timeoutRetries = 0;
+  discardStreak = 0;
   if (txBuf.available() <= lowWater) txLocked = false;
+  TX_CRITICAL_EXIT(this);
+  updatePacingAfterSuccess();
+}
 
+void BLESerial::updatePacingAfterSuccess() {
   // 2) Cooldown gate after a backoff
   {
     TX_CRITICAL_ENTER(this); // ----------------

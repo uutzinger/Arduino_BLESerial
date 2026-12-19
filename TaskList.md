@@ -558,3 +558,24 @@ Examples:
 ### P2 - NameSpace and API Cleanup
 
 - [x] Merge [BenUniqcode’s PR #1](https://github.com/uutzinger/Arduino_BLESerial/pull/1) and document the enum migration for 2.0.0. `Mode`, `Security`, `PairingPolicy`, `PumpMode`, `TxState`, and `TxSuccess` now live in `BLESerial`. The API reference uses qualified names, and the changelog explains how to update sketches that used the global names.
+
+## P1 - BLE transmit queue stalls during full-rate telemetry
+
+- [x] Use the immediate targeted NimBLE notification result for each chunk. Bound
+  congestion retries and invalidate staged bytes on unsubscribe or disconnect.
+- [x] Pass the targeted transmit regression, LineReader test, and PHY adaptation
+  test. Compile the ESP32-C3 minimal example and ESP32-C5 Temperature Firmware
+  against this worktree using Arduino ESP32 4.0.0 and NimBLE-Arduino 2.6.0.
+- [x] Repeat the direct BlueZ and USB telemetry comparison with SerialUI closed.
+  The first candidate exhausted six 5 ms retries on `ENOMEM`. With 20–200 ms
+  backoff and a 16-retry budget, the C5 received 6,071 BLE rows and 6,074 USB
+  rows in 120.02 s at `Lba1`, with zero new drops or disconnects. All 680
+  resource misses in that run were mbuf allocation failures. The longest
+  observed notification gap was 1.994 s. `Lba5` passed both control runs.
+- [ ] Investigate remaining notification gaps and GATT latency before merging.
+  Separate command probes measured GATT write responses of 0.35–1.79 s with
+  reporting paused and 3.58–5.82 s at full rate. Replies arrived 12–25 ms after
+  the paused write responses and 15 ms, 27 ms, and 1.49 s after the loaded
+  write responses. Capture ATT writes, responses and notifications together.
+  Compare batching separately if the trace shows notification load is
+  delaying commands. Restore the live telemetry settings after each test.
