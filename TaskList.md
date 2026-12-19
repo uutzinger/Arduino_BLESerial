@@ -579,3 +579,20 @@ Examples:
   write responses. Capture ATT writes, responses and notifications together.
   Compare batching separately if the trace shows notification load is
   delaying commands. Restore the live telemetry settings after each test.
+  - Dec 19 C5 ATT capture completed using BlueZ directly with SerialUI closed.
+    At full rate the branch build received 2,025 BLE and 2,024 USB rows in 40 s
+    with no drops or disconnects. For three `A` writes, the central controller
+    reported completion in 2–7 ms. ATT write responses arrived in 3.95–4.96 s
+    and the UART replies followed 10–18 ms later. The largest HCI notification
+    gap was 1.985 s. Paused reporting also produced ATT delays up to 1.67 s.
+  - A separate, temporary Temperature Firmware build batches high-rate
+    telemetry up to 105 bytes or 80 ms. It delivered 2,024 BLE and 2,025 USB
+    rows in 40 s with zero drops, disconnects, or allocation failures.
+    At full rate, ATT responses were 0.89–1.94 s, the largest notification
+    gap at HCI was 0.123 s, and median notification payload grew from 21 to
+    105 bytes. This establishes a benefit from batching under load. The
+    remaining GATT delays are also present with telemetry paused.
+  - All six Arduino validation builds and the targeted TX, PHY adaptation
+    and LineReader host tests passed. The batching experiment was kept out of
+    the library branch. Raw HCI capture on the test host is
+    `/tmp/medibrick-release-att.btsnoop`.
